@@ -6,12 +6,13 @@ import com.example.jdtakeouthelper.model.Dish
 import com.example.jdtakeouthelper.model.FullReductionRule
 import com.example.jdtakeouthelper.model.MonthlyCardConfig
 import com.example.jdtakeouthelper.model.Store
+import com.example.jdtakeouthelper.model.StoreCategory
 import org.json.JSONArray
 import org.json.JSONObject
 
 class LocalStorage(context: Context) {
 
-    private val prefs = context.getSharedPreferences("jd_takeout_helper_prefs", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("jd_takeout_helper_v2_prefs", Context.MODE_PRIVATE)
 
     fun loadCoupons(): List<Coupon> {
         val raw = prefs.getString(KEY_COUPONS, null) ?: return defaultCoupons()
@@ -54,6 +55,7 @@ class LocalStorage(context: Context) {
                 enabled = o.optBoolean("enabled", true),
                 extraDiscount = o.optDouble("extraDiscount", 2.0),
                 extraDiscountMinSpend = o.optDouble("extraDiscountMinSpend", 15.0),
+                discountRate = o.optDouble("discountRate", 0.95),
                 deliveryFeeDiscount = o.optDouble("deliveryFeeDiscount", 3.0)
             )
         }.getOrElse { MonthlyCardConfig() }
@@ -64,6 +66,7 @@ class LocalStorage(context: Context) {
             put("enabled", config.enabled)
             put("extraDiscount", config.extraDiscount)
             put("extraDiscountMinSpend", config.extraDiscountMinSpend)
+            put("discountRate", config.discountRate)
             put("deliveryFeeDiscount", config.deliveryFeeDiscount)
         }
         prefs.edit().putString(KEY_MONTHLY_CARD, o.toString()).apply()
@@ -93,6 +96,11 @@ class LocalStorage(context: Context) {
                 Store(
                     id = o.optString("id"),
                     name = o.optString("name"),
+                    category = StoreCategory.fromNameOrDefault(o.optString("category")),
+                    isSelfOperated = o.optBoolean("selfOp", false),
+                    rating = o.optDouble("rating", 4.7),
+                    deliveryMinutes = o.optInt("minutes", 28),
+                    distanceKm = o.optDouble("distance", 1.5),
                     minOrderThreshold = o.optDouble("minThreshold", 0.0),
                     deliveryFee = o.optDouble("deliveryFee", 0.0),
                     fullReductions = rules,
@@ -124,6 +132,11 @@ class LocalStorage(context: Context) {
             arr.put(JSONObject().apply {
                 put("id", s.id)
                 put("name", s.name)
+                put("category", s.category.name)
+                put("selfOp", s.isSelfOperated)
+                put("rating", s.rating)
+                put("minutes", s.deliveryMinutes)
+                put("distance", s.distanceKm)
                 put("minThreshold", s.minOrderThreshold)
                 put("deliveryFee", s.deliveryFee)
                 put("rules", rulesArr)
@@ -134,40 +147,125 @@ class LocalStorage(context: Context) {
     }
 
     private fun defaultCoupons(): List<Coupon> = listOf(
-        Coupon(name = "京东外卖满20减9红包", minSpend = 20.0, discount = 9.0, stackableWithStorePromo = true),
-        Coupon(name = "京东外卖满15减6红包", minSpend = 15.0, discount = 6.0, stackableWithStorePromo = true),
-        Coupon(name = "大额专享满30减14券", minSpend = 30.0, discount = 14.0, stackableWithStorePromo = false)
+        Coupon(name = "超级餐补券 满20减9", minSpend = 20.0, discount = 9.0, stackableWithStorePromo = true),
+        Coupon(name = "秒送外卖券 满15减6", minSpend = 15.0, discount = 6.0, stackableWithStorePromo = true),
+        Coupon(name = "大额专享券 满30减14", minSpend = 30.0, discount = 14.0, stackableWithStorePromo = false)
     )
 
     private fun defaultStores(): List<Store> = listOf(
+        // 汉堡披萨
         Store(
-            name = "老乡鸡（示例店）",
-            minOrderThreshold = 20.0,
-            deliveryFee = 3.5,
-            fullReductions = listOf(FullReductionRule(20.0, 3.0), FullReductionRule(35.0, 8.0)),
-            dishes = listOf(
-                Dish(name = "葱油鸡+米饭单人餐", price = 23.8, packagingFee = 2.0),
-                Dish(name = "农家小炒肉套餐", price = 28.0, packagingFee = 2.0)
-            )
-        ),
-        Store(
-            name = "塔斯汀汉堡（示例店）",
+            name = "塔斯汀中国汉堡（示例）",
+            category = StoreCategory.BURGER_PIZZA,
+            rating = 4.8,
+            deliveryMinutes = 26,
+            distanceKm = 1.2,
             minOrderThreshold = 15.0,
             deliveryFee = 3.0,
-            fullReductions = listOf(FullReductionRule(20.0, 4.0)),
+            fullReductions = listOf(FullReductionRule(20.0, 4.0), FullReductionRule(35.0, 9.0)),
             dishes = listOf(
                 Dish(name = "香辣鸡腿中国汉堡+可乐", price = 19.9, packagingFee = 1.5),
-                Dish(name = "双堡单人饱腹餐", price = 29.9, packagingFee = 2.0)
+                Dish(name = "藤椒鸡腿双堡单人餐", price = 28.9, packagingFee = 2.0)
             )
         ),
         Store(
-            name = "张亮麻辣烫（示例店）",
-            minOrderThreshold = 20.0,
+            name = "必胜客宅急送（示例）",
+            category = StoreCategory.BURGER_PIZZA,
+            rating = 4.7,
+            deliveryMinutes = 34,
+            distanceKm = 2.1,
+            minOrderThreshold = 25.0,
+            deliveryFee = 4.0,
+            fullReductions = listOf(FullReductionRule(35.0, 8.0)),
+            dishes = listOf(
+                Dish(name = "超级至尊9寸披萨单人享", price = 34.0, packagingFee = 2.5)
+            )
+        ),
+        // 咖啡奶茶
+        Store(
+            name = "库迪咖啡 COTTI（示例）",
+            category = StoreCategory.COFFEE_TEA,
+            rating = 4.9,
+            deliveryMinutes = 19,
+            distanceKm = 0.8,
+            minOrderThreshold = 15.0,
             deliveryFee = 2.5,
+            fullReductions = listOf(FullReductionRule(18.0, 3.0)),
+            dishes = listOf(
+                Dish(name = "生椰拿铁大杯+美式双杯", price = 19.8, packagingFee = 1.5),
+                Dish(name = "潘帕斯蓝生酪拿铁", price = 15.9, packagingFee = 1.0)
+            )
+        ),
+        Store(
+            name = "霸王茶姬（示例）",
+            category = StoreCategory.COFFEE_TEA,
+            rating = 4.8,
+            deliveryMinutes = 24,
+            distanceKm = 1.4,
+            minOrderThreshold = 18.0,
+            deliveryFee = 3.0,
+            fullReductions = listOf(FullReductionRule(25.0, 4.0)),
+            dishes = listOf(
+                Dish(name = "伯牙绝弦大杯（标准冰）", price = 20.0, packagingFee = 1.5)
+            )
+        ),
+        // 米粉面饭
+        Store(
+            name = "七鲜小厨·京东自营（示例）",
+            category = StoreCategory.RICE_NOODLE,
+            isSelfOperated = true,
+            rating = 4.8,
+            deliveryMinutes = 28,
+            distanceKm = 1.1,
+            minOrderThreshold = 15.0,
+            deliveryFee = 3.0,
+            fullReductions = listOf(FullReductionRule(20.0, 4.0), FullReductionRule(35.0, 9.0)),
+            dishes = listOf(
+                Dish(name = "现炒小炒牛肉+五常米饭", price = 22.8, packagingFee = 1.5),
+                Dish(name = "招牌黑金香菇卤肉饭", price = 18.5, packagingFee = 1.5)
+            )
+        ),
+        // 便利店
+        Store(
+            name = "7-ELEVEN 便利店（示例）",
+            category = StoreCategory.CONVENIENCE,
+            rating = 4.7,
+            deliveryMinutes = 22,
+            distanceKm = 0.7,
+            minOrderThreshold = 20.0,
+            deliveryFee = 3.0,
             fullReductions = listOf(FullReductionRule(25.0, 5.0)),
             dishes = listOf(
-                Dish(name = "经典骨汤单人荤素碗", price = 24.5, packagingFee = 2.0),
-                Dish(name = "轻量素菜解馋碗", price = 15.0, packagingFee = 1.5)
+                Dish(name = "好炖关东煮+饭团+乌龙茶", price = 23.5, packagingFee = 1.0),
+                Dish(name = "黑椒鸡排便当+酸奶", price = 21.9, packagingFee = 1.0)
+            )
+        ),
+        // 水果生鲜
+        Store(
+            name = "百果园（示例）",
+            category = StoreCategory.FRUIT_FRESH,
+            rating = 4.8,
+            deliveryMinutes = 30,
+            distanceKm = 1.6,
+            minOrderThreshold = 20.0,
+            deliveryFee = 3.5,
+            fullReductions = listOf(FullReductionRule(29.0, 6.0)),
+            dishes = listOf(
+                Dish(name = "鲜切麒麟西瓜+阳光玫瑰拼盘", price = 28.8, packagingFee = 1.5)
+            )
+        ),
+        // 夜宵烧烤
+        Store(
+            name = "木屋烧烤（示例）",
+            category = StoreCategory.BBQ_SNACK,
+            rating = 4.6,
+            deliveryMinutes = 35,
+            distanceKm = 2.3,
+            minOrderThreshold = 25.0,
+            deliveryFee = 4.0,
+            fullReductions = listOf(FullReductionRule(35.0, 8.0)),
+            dishes = listOf(
+                Dish(name = "羔羊肉串6串+烤鸡翅+烤茄子", price = 36.0, packagingFee = 2.0)
             )
         )
     )

@@ -5,16 +5,23 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
+val JdRed = Color(0xFFE1251B)
+val JdRedLight = Color(0xFFFFECEA)
+val JdGoldBg = Color(0xFFFFF4E0)
+val JdGoldText = Color(0xFF8C5300)
+val JdYellowTag = Color(0xFFFFD633)
+val JdGreen = Color(0xFF1F7A5A)
+
 private val JdColorScheme = lightColorScheme(
-    primary = Color(0xFFD92B2B),
+    primary = JdRed,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFFFDAD6),
-    onPrimaryContainer = Color(0xFF410002),
-    secondary = Color(0xFF1F6F5B),
+    primaryContainer = JdRedLight,
+    onPrimaryContainer = Color(0xFF5C0A06),
+    secondary = JdGreen,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD2F4E8),
-    onSecondaryContainer = Color(0xFF002018),
-    background = Color(0xFFF7F7F9),
+    secondaryContainer = Color(0xFFD5F5E7),
+    onSecondaryContainer = Color(0xFF002116),
+    background = Color(0xFFF5F6F8),
     surface = Color.White,
     surfaceVariant = Color(0xFFF0F1F5)
 )
