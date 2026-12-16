@@ -1,5 +1,7 @@
 package com.example.jdtakeouthelper.ui
 
+import android.content.Intent
+import android.content.SharedPreferences
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -30,8 +33,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.example.jdtakeouthelper.data.LocalStorage
 import com.example.jdtakeouthelper.engine.DealCalculator
+import com.example.jdtakeouthelper.model.CaptureRecord
 import com.example.jdtakeouthelper.model.Coupon
 import com.example.jdtakeouthelper.model.DealResult
 import com.example.jdtakeouthelper.model.Dish
@@ -39,20 +44,57 @@ import com.example.jdtakeouthelper.model.MonthlyCardConfig
 import com.example.jdtakeouthelper.model.SortMode
 import com.example.jdtakeouthelper.model.Store
 import com.example.jdtakeouthelper.model.StoreCategory
+import com.example.jdtakeouthelper.service.FloatingOverlayService
 import com.example.jdtakeouthelper.util.JdLauncher
+import com.example.jdtakeouthelper.util.PermissionHelper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainApp(storage: LocalStorage) {
+fun MainApp(storage: LocalStorage, resumeTick: Int) {
+    val context = LocalContext.current
+
     var selectedTab by remember { mutableIntStateOf(0) }
     var coupons by remember { mutableStateOf(storage.loadCoupons()) }
     var monthlyCard by remember { mutableStateOf(storage.loadMonthlyCard()) }
     var stores by remember { mutableStateOf(storage.loadStores()) }
+    var history by remember { mutableStateOf(storage.loadCaptureHistory()) }
+
+    var hasOverlay by remember { mutableStateOf(PermissionHelper.hasOverlayPermission(context)) }
+    var hasAccessibility by remember { mutableStateOf(PermissionHelper.isAccessibilityEnabled(context)) }
+    var overlayRunning by remember { mutableStateOf(FloatingOverlayService.isRunning) }
+    var showPermissionDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
 
     var selectedCategory by remember { mutableStateOf(StoreCategory.ALL) }
     var sortMode by remember { mutableStateOf(SortMode.LOWEST_PRICE) }
     var searchQuery by remember { mutableStateOf("") }
     var onlyQualified by remember { mutableStateOf(false) }
+
+    // 页面返回前台时刷新权限与本地数据
+    LaunchedEffect(resumeTick) {
+        hasOverlay = PermissionHelper.hasOverlayPermission(context)
+        hasAccessibility = PermissionHelper.isAccessibilityEnabled(context)
+        overlayRunning = FloatingOverlayService.isRunning
+        coupons = storage.loadCoupons()
+        monthlyCard = storage.loadMonthlyCard()
+        stores = storage.loadStores()
+        history = storage.loadCaptureHistory()
+    }
+
+    // 监听悬浮窗写入变化，实时刷新列表
+    DisposableEffect(storage) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            coupons = storage.loadCoupons()
+            monthlyCard = storage.loadMonthlyCard()
+            stores = storage.loadStores()
+            history = storage.loadCaptureHistory()
+        }
+        storage.prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { storage.prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     fun updateCoupons(newList: List<Coupon>) {
         coupons = newList
@@ -67,6 +109,23 @@ fun MainApp(storage: LocalStorage) {
     fun updateStores(newList: List<Store>) {
         stores = newList
         storage.saveStores(newList)
+    }
+
+    fun toggleFloatingAndOpenJd() {
+        hasOverlay = PermissionHelper.hasOverlayPermission(context)
+        hasAccessibility = PermissionHelper.isAccessibilityEnabled(context)
+        if (!hasOverlay || !hasAccessibility) {
+            showPermissionDialog = true
+            return
+        }
+        if (FloatingOverlayService.isRunning) {
+            context.stopService(Intent(context, FloatingOverlayService::class.java))
+            overlayRunning = false
+        } else {
+            ContextCompat.startForegroundService(context, Intent(context, FloatingOverlayService::class.java))
+            overlayRunning = true
+            JdLauncher.openJdAppOnly(context)
+        }
     }
 
     val rankedDeals = remember(stores, coupons, monthlyCard, selectedCategory, searchQuery, onlyQualified, sortMode) {
@@ -91,6 +150,15 @@ fun MainApp(storage: LocalStorage) {
                             if (selectedTab == 1) "我的红包与超级月卡" else "商铺与菜品管理",
                             fontWeight = FontWeight.Bold
                         )
+                    },
+                    actions = {
+                        TextButton(onClick = {
+                            storage.clearSampleData()
+                            stores = storage.loadStores()
+                            coupons = storage.loadCoupons()
+                        }) {
+                            Text("清空示例", fontSize = 12.sp)
+                        }
                     }
                 )
             }
@@ -131,7 +199,11 @@ fun MainApp(storage: LocalStorage) {
                     onlyQualified = onlyQualified,
                     onToggleOnlyQualified = { onlyQualified = it },
                     activeCouponCount = coupons.count { it.enabled },
-                    monthlyCard = monthlyCard
+                    monthlyCard = monthlyCard,
+                    overlayRunning = overlayRunning,
+                    historyCount = history.size,
+                    onToggleFloating = ::toggleFloatingAndOpenJd,
+                    onOpenHistory = { showHistoryDialog = true }
                 )
                 1 -> WalletScreen(
                     coupons = coupons,
@@ -145,6 +217,71 @@ fun MainApp(storage: LocalStorage) {
                 )
             }
         }
+    }
+
+    if (showPermissionDialog) {
+        val tip = PermissionHelper.getRestrictedTip()
+        AlertDialog(
+            onDismissRequest = { showPermissionDialog = false },
+            title = { Text("开启悬浮窗实时采集权限") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("挂起悬浮窗读取京东页面上的券额与价格，需要开启以下两项系统权限（仅只读识别，不自动点击）：")
+                    Text("1. 悬浮窗权限：${if (hasOverlay) "已开启 ✓" else "未开启"}")
+                    Text("2. 无障碍只读服务：${if (hasAccessibility) "已开启 ✓" else "未开启"}")
+                    if (tip != null) {
+                        HorizontalDivider()
+                        Text(tip, fontSize = 12.sp, color = Color.DarkGray)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showPermissionDialog = false
+                    if (!hasOverlay) PermissionHelper.openOverlaySettings(context)
+                    else PermissionHelper.openAccessibilitySettings(context)
+                }) {
+                    Text(if (!hasOverlay) "去开悬浮窗" else "去开无障碍")
+                }
+            },
+            dismissButton = {
+                if (tip != null) {
+                    TextButton(onClick = { PermissionHelper.openAppDetailsSettings(context) }) {
+                        Text("应用信息")
+                    }
+                } else {
+                    TextButton(onClick = { showPermissionDialog = false }) { Text("稍后") }
+                }
+            }
+        )
+    }
+
+    if (showHistoryDialog) {
+        val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            title = { Text("悬浮窗采集历史（最近 ${history.size} 条）") },
+            text = {
+                if (history.isEmpty()) {
+                    Text("还没有采集记录。点击顶部「挂浮窗去京东」后，在京东优惠券或秒送页点「采集本页」即可自动入库。")
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(history) { rec: CaptureRecord ->
+                            Text(
+                                "${fmt.format(Date(rec.timestamp))} · ${rec.summary}",
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistoryDialog = false }) { Text("知道了") }
+            }
+        )
     }
 }
 
@@ -160,19 +297,21 @@ private fun MiaosongHomeScreen(
     onlyQualified: Boolean,
     onToggleOnlyQualified: (Boolean) -> Unit,
     activeCouponCount: Int,
-    monthlyCard: MonthlyCardConfig
+    monthlyCard: MonthlyCardConfig,
+    overlayRunning: Boolean,
+    historyCount: Int,
+    onToggleFloating: () -> Unit,
+    onOpenHistory: () -> Unit
 ) {
     val context = LocalContext.current
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 仿京东秒送顶部红白头部
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color.White)
                 .padding(top = 12.dp, bottom = 10.dp)
         ) {
-            // 标题行：秒送 外卖 + 一键打开京东
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -188,12 +327,9 @@ private fun MiaosongHomeScreen(
                         color = JdRed
                     )
                     Spacer(Modifier.width(6.dp))
-                    Surface(
-                        color = JdYellowTag,
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
+                    Surface(color = JdYellowTag, shape = RoundedCornerShape(6.dp)) {
                         Text(
-                            text = "外卖比价",
+                            text = "浮窗比价",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color(0xFF332200),
@@ -202,25 +338,40 @@ private fun MiaosongHomeScreen(
                     }
                 }
 
-                FilledTonalButton(
-                    onClick = { JdLauncher.openJdMiaosong(context, searchQuery.ifBlank { "京东秒送外卖" }) },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    Text("打开京东秒送", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = onOpenHistory,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("历史($historyCount)", fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = onToggleFloating,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (overlayRunning) JdGreen else JdRed
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text(
+                            if (overlayRunning) "关闭浮窗" else "挂浮窗去京东",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
 
             Spacer(Modifier.height(10.dp))
 
-            // 仿京东红框搜索栏
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
-                    .height(42.dp)
-                    .clip(RoundedCornerShape(21.dp))
-                    .border(1.5.dp, JdRed, RoundedCornerShape(21.dp))
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .border(1.5.dp, JdRed, RoundedCornerShape(20.dp))
                     .background(Color.White)
                     .padding(start = 12.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -229,15 +380,9 @@ private fun MiaosongHomeScreen(
                 Spacer(Modifier.width(6.dp))
                 Box(modifier = Modifier.weight(1f)) {
                     if (searchQuery.isEmpty()) {
-                        Text(
-                            text = "搜汉堡、奶茶、便利店或菜品名",
-                            color = Color.Gray,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Text("搜已采集的门店、汉堡、奶茶或菜品", color = Color.Gray, fontSize = 13.sp, maxLines = 1)
                     }
-                    androidx.compose.foundation.text.BasicTextField(
+                    BasicTextField(
                         value = searchQuery,
                         onValueChange = onSearchQueryChange,
                         singleLine = true,
@@ -251,13 +396,12 @@ private fun MiaosongHomeScreen(
                 }
                 Button(
                     onClick = {
-                        if (searchQuery.isNotBlank()) {
-                            JdLauncher.openJdMiaosong(context, searchQuery)
-                        }
+                        if (searchQuery.isNotBlank()) JdLauncher.openJdMiaosong(context, searchQuery)
+                        else JdLauncher.openJdAppOnly(context)
                     },
                     shape = RoundedCornerShape(18.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp)
                 ) {
                     Text("搜京东", fontSize = 12.sp)
                 }
@@ -265,7 +409,6 @@ private fun MiaosongHomeScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            // 横向栏目条：全部推荐 / 汉堡披萨 / 咖啡奶茶 / 米粉面饭 / 便利店 / 水果生鲜 / 夜宵烧烤
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -290,11 +433,8 @@ private fun MiaosongHomeScreen(
 
             Spacer(Modifier.height(8.dp))
 
-            // 排序与起送筛选条
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -310,29 +450,20 @@ private fun MiaosongHomeScreen(
                         )
                     }
                 }
-
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("仅看达起送", fontSize = 12.sp, color = Color.DarkGray)
                     Spacer(Modifier.width(4.dp))
-                    Switch(
-                        checked = onlyQualified,
-                        onCheckedChange = onToggleOnlyQualified,
-                        modifier = Modifier.height(24.dp)
-                    )
+                    Switch(checked = onlyQualified, onCheckedChange = onToggleOnlyQualified, modifier = Modifier.height(24.dp))
                 }
             }
         }
 
-        // 权益摘要提示条
-        Surface(
-            color = JdGoldBg,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Surface(color = JdGoldBg, modifier = Modifier.fillMaxWidth()) {
             val monthlyLabel = if (monthlyCard.enabled) {
-                "超级月卡(${DealCalculator.formatDiscountFold(monthlyCard.discountRate)} + 立减¥${DealCalculator.trimZero(monthlyCard.extraDiscount)} + 运费减¥${DealCalculator.trimZero(monthlyCard.deliveryFeeDiscount)})"
+                "月卡剩余${monthlyCard.remainingCount}张(${DealCalculator.formatDiscountFold(monthlyCard.discountRate)} + 立减¥${DealCalculator.trimZero(monthlyCard.extraDiscount)})"
             } else "月卡未开启"
             Text(
-                text = "当前生效：$activeCouponCount 张红包 · $monthlyLabel",
+                text = "当前库：$activeCouponCount 张券 · $monthlyLabel",
                 fontSize = 11.sp,
                 color = JdGoldText,
                 maxLines = 1,
@@ -341,7 +472,6 @@ private fun MiaosongHomeScreen(
             )
         }
 
-        // 栏目下的配送与低价排序列表
         LazyColumn(
             contentPadding = PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -353,7 +483,7 @@ private fun MiaosongHomeScreen(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("当前栏目暂无匹配菜品，可在底部「商铺管理」添加", color = Color.Gray, fontSize = 14.sp)
+                        Text("暂无菜品，点击右上角「挂浮窗去京东」即可采集真实门店", color = Color.Gray, fontSize = 13.sp)
                     }
                 }
             } else {
@@ -370,11 +500,7 @@ private fun MiaosongHomeScreen(
 }
 
 @Composable
-private fun MiaosongDealCard(
-    rank: Int,
-    deal: DealResult,
-    onGoJd: () -> Unit
-) {
+private fun MiaosongDealCard(rank: Int, deal: DealResult, onGoJd: () -> Unit) {
     var expanded by remember { mutableStateOf(rank <= 2) }
 
     Card(
@@ -383,20 +509,13 @@ private fun MiaosongDealCard(
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // 第一行：外卖/自营标签 + 店名 + 预计送达 & 距离
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Surface(
                         color = if (deal.store.isSelfOperated) JdRed else JdYellowTag,
                         shape = RoundedCornerShape(4.dp)
@@ -410,43 +529,16 @@ private fun MiaosongDealCard(
                         )
                     }
                     Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = deal.store.name,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Text(deal.store.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "约${deal.store.deliveryMinutes}分钟 · ${DealCalculator.trimZero(deal.store.distanceKm)}km",
-                    fontSize = 11.sp,
-                    color = Color.Gray
-                )
+                Text("约${deal.store.deliveryMinutes}分 · ${DealCalculator.trimZero(deal.store.distanceKm)}km", fontSize = 11.sp, color = Color.Gray)
             }
 
-            // 第二行：评分 · 起送 · 配送费标签（仿京东秒送信息行）
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "${deal.store.rating}分",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = JdRed
-                )
-                Text(
-                    text = "起送约¥${DealCalculator.trimZero(deal.store.minOrderThreshold)}",
-                    fontSize = 12.sp,
-                    color = Color.DarkGray
-                )
-                val deliveryLabel = if (deal.actualDeliveryFee <= 0.0) {
-                    "免运费"
-                } else {
-                    "配送¥${DealCalculator.trimZero(deal.actualDeliveryFee)}"
-                }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${deal.store.rating}分", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = JdRed)
+                Text("起送约¥${DealCalculator.trimZero(deal.store.minOrderThreshold)}", fontSize = 12.sp, color = Color.DarkGray)
+                val deliveryLabel = if (deal.actualDeliveryFee <= 0.0) "免运费" else "配送¥${DealCalculator.trimZero(deal.actualDeliveryFee)}"
                 Surface(
                     color = if (deal.actualDeliveryFee <= 0.0) Color(0xFFE6F7F0) else Color(0xFFF4F5F7),
                     shape = RoundedCornerShape(4.dp)
@@ -461,44 +553,23 @@ private fun MiaosongDealCard(
                 }
                 if (rank == 1 && deal.meetsThreshold) {
                     Surface(color = JdRedLight, shape = RoundedCornerShape(4.dp)) {
-                        Text(
-                            text = "本栏最划算",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = JdRed,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
+                        Text("本栏最划算", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = JdRed, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
                     }
                 }
             }
 
-            // 第三行：菜品名 + 醒目到手价 + 一键去京东秒送
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = deal.dish.name,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF1A1A1A)
-                    )
-                    Text(
-                        text = "原价+打包 ¥${DealCalculator.trimZero(deal.subtotalWithPackaging)} · 共省 ¥${DealCalculator.trimZero(deal.totalSaved)}",
-                        fontSize = 12.sp,
-                        color = JdGreen
-                    )
+                    Text(deal.dish.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF1A1A1A))
+                    Text("原价+打包 ¥${DealCalculator.trimZero(deal.subtotalWithPackaging)} · 共省 ¥${DealCalculator.trimZero(deal.totalSaved)}", fontSize = 12.sp, color = JdGreen)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            text = "¥${DealCalculator.trimZero(deal.finalPrice)}",
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = JdRed
-                        )
+                        Text("¥${DealCalculator.trimZero(deal.finalPrice)}", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = JdRed)
                         Text("预估到手", fontSize = 10.sp, color = Color.Gray)
                     }
                     Spacer(Modifier.width(10.dp))
@@ -514,69 +585,33 @@ private fun MiaosongDealCard(
             }
 
             if (!deal.meetsThreshold) {
-                Surface(
-                    color = Color(0xFFFFF3CD),
-                    shape = RoundedCornerShape(6.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "未达起送价（还差 ¥${DealCalculator.trimZero(deal.shortageAmount)} 凑单）",
-                        color = Color(0xFF856404),
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                Surface(color = Color(0xFFFFF3CD), shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text("未达起送价（还差 ¥${DealCalculator.trimZero(deal.shortageAmount)} 凑单）", color = Color(0xFF856404), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
                 }
             }
 
-            // 可展开的优惠拆解明细
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded },
+                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = deal.strategyNote,
-                    fontSize = 11.sp,
-                    color = Color.Gray
-                )
-                Text(
-                    text = if (expanded) "收起明细 ▲" else "查看明细 ▼",
-                    fontSize = 11.sp,
-                    color = JdRed
-                )
+                Text(deal.strategyNote, fontSize = 11.sp, color = Color.Gray)
+                Text(if (expanded) "收起明细 ▲" else "查看明细 ▼", fontSize = 11.sp, color = JdRed)
             }
 
             if (expanded) {
-                Surface(
-                    color = Color(0xFFFAFAFC),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
+                Surface(color = Color(0xFFFAFAFC), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         DetailRow("商品原价 + 打包费", "¥${DealCalculator.trimZero(deal.dish.price)} + ¥${DealCalculator.trimZero(deal.dish.packagingFee)}")
                         DetailRow(
                             "配送费",
-                            if (deal.actualDeliveryFee < deal.originalDeliveryFee)
-                                "¥${DealCalculator.trimZero(deal.actualDeliveryFee)}（原¥${DealCalculator.trimZero(deal.originalDeliveryFee)}，月卡已减）"
+                            if (deal.actualDeliveryFee < deal.originalDeliveryFee) "¥${DealCalculator.trimZero(deal.actualDeliveryFee)}（原¥${DealCalculator.trimZero(deal.originalDeliveryFee)}，月卡已减）"
                             else "¥${DealCalculator.trimZero(deal.actualDeliveryFee)}"
                         )
-                        if (deal.storeReduction > 0) {
-                            DetailRow("店铺满减", "-¥${DealCalculator.trimZero(deal.storeReduction)}", highlight = true)
-                        }
-                        if (deal.appliedCoupon != null && deal.couponDiscount > 0) {
-                            DetailRow("匹配红包（${deal.appliedCoupon.name}）", "-¥${DealCalculator.trimZero(deal.couponDiscount)}", highlight = true)
-                        }
-                        if (deal.monthlyCardExtraDiscount > 0) {
-                            DetailRow("月卡固定立减", "-¥${DealCalculator.trimZero(deal.monthlyCardExtraDiscount)}", highlight = true)
-                        }
-                        if (deal.monthlyCardRateSaved > 0) {
-                            DetailRow("超级月卡折上折", "-¥${DealCalculator.trimZero(deal.monthlyCardRateSaved)}", highlight = true)
-                        }
+                        if (deal.storeReduction > 0) DetailRow("店铺满减", "-¥${DealCalculator.trimZero(deal.storeReduction)}", true)
+                        if (deal.appliedCoupon != null && deal.couponDiscount > 0) DetailRow("匹配红包（${deal.appliedCoupon.name}）", "-¥${DealCalculator.trimZero(deal.couponDiscount)}", true)
+                        if (deal.monthlyCardExtraDiscount > 0) DetailRow("月卡固定立减", "-¥${DealCalculator.trimZero(deal.monthlyCardExtraDiscount)}", true)
+                        if (deal.monthlyCardRateSaved > 0) DetailRow("超级月卡折上折", "-¥${DealCalculator.trimZero(deal.monthlyCardRateSaved)}", true)
                     }
                 }
             }
@@ -586,17 +621,9 @@ private fun MiaosongDealCard(
 
 @Composable
 private fun DetailRow(label: String, value: String, highlight: Boolean = false) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, fontSize = 12.sp, color = Color.DarkGray)
-        Text(
-            value,
-            fontSize = 12.sp,
-            fontWeight = if (highlight) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (highlight) JdRed else Color(0xFF222222)
-        )
+        Text(value, fontSize = 12.sp, fontWeight = if (highlight) FontWeight.SemiBold else FontWeight.Normal, color = if (highlight) JdRed else Color(0xFF222222))
     }
 }
 
@@ -608,42 +635,25 @@ private fun WalletScreen(
     onUpdateMonthlyCard: (MonthlyCardConfig) -> Unit
 ) {
     var showAddCoupon by remember { mutableStateOf(false) }
-
     var extraDiscountText by remember { mutableStateOf(DealCalculator.trimZero(monthlyCard.extraDiscount)) }
     var extraMinText by remember { mutableStateOf(DealCalculator.trimZero(monthlyCard.extraDiscountMinSpend)) }
     var rateText by remember { mutableStateOf(DealCalculator.trimZero(monthlyCard.discountRate * 10.0)) }
     var deliveryDiscountText by remember { mutableStateOf(DealCalculator.trimZero(monthlyCard.deliveryFeeDiscount)) }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("超级月卡 / 会员再减", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Switch(
-                                checked = monthlyCard.enabled,
-                                onCheckedChange = { onUpdateMonthlyCard(monthlyCard.copy(enabled = it)) }
-                            )
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("超级月卡（剩余 ${monthlyCard.remainingCount} 张）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Switch(checked = monthlyCard.enabled, onCheckedChange = { onUpdateMonthlyCard(monthlyCard.copy(enabled = it)) })
                         }
                         if (monthlyCard.enabled) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = extraMinText,
-                                    onValueChange = {
-                                        extraMinText = it
-                                        it.toDoubleOrNull()?.let { v -> onUpdateMonthlyCard(monthlyCard.copy(extraDiscountMinSpend = v)) }
-                                    },
+                                    onValueChange = { extraMinText = it; it.toDoubleOrNull()?.let { v -> onUpdateMonthlyCard(monthlyCard.copy(extraDiscountMinSpend = v)) } },
                                     label = { Text("立减门槛(元)") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     singleLine = true,
@@ -651,10 +661,7 @@ private fun WalletScreen(
                                 )
                                 OutlinedTextField(
                                     value = extraDiscountText,
-                                    onValueChange = {
-                                        extraDiscountText = it
-                                        it.toDoubleOrNull()?.let { v -> onUpdateMonthlyCard(monthlyCard.copy(extraDiscount = v)) }
-                                    },
+                                    onValueChange = { extraDiscountText = it; it.toDoubleOrNull()?.let { v -> onUpdateMonthlyCard(monthlyCard.copy(extraDiscount = v)) } },
                                     label = { Text("月卡立减(元)") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     singleLine = true,
@@ -664,14 +671,7 @@ private fun WalletScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = rateText,
-                                    onValueChange = {
-                                        rateText = it
-                                        it.toDoubleOrNull()?.let { fold ->
-                                            if (fold in 5.0..10.0) {
-                                                onUpdateMonthlyCard(monthlyCard.copy(discountRate = fold / 10.0))
-                                            }
-                                        }
-                                    },
+                                    onValueChange = { rateText = it; it.toDoubleOrNull()?.let { fold -> if (fold in 5.0..10.0) onUpdateMonthlyCard(monthlyCard.copy(discountRate = fold / 10.0)) } },
                                     label = { Text("月卡折扣(如9.5)") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     singleLine = true,
@@ -679,10 +679,7 @@ private fun WalletScreen(
                                 )
                                 OutlinedTextField(
                                     value = deliveryDiscountText,
-                                    onValueChange = {
-                                        deliveryDiscountText = it
-                                        it.toDoubleOrNull()?.let { v -> onUpdateMonthlyCard(monthlyCard.copy(deliveryFeeDiscount = v)) }
-                                    },
+                                    onValueChange = { deliveryDiscountText = it; it.toDoubleOrNull()?.let { v -> onUpdateMonthlyCard(monthlyCard.copy(deliveryFeeDiscount = v)) } },
                                     label = { Text("运费减免(元)") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     singleLine = true,
@@ -694,34 +691,21 @@ private fun WalletScreen(
                 }
             }
 
-            item {
-                Text(
-                    "我的红包仓库（${coupons.size} 张）",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+            item { Text("我的红包仓库（${coupons.size} 张）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
 
             itemsIndexed(coupons) { _, coupon ->
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(coupon.name, fontWeight = FontWeight.Bold)
                             Text(
                                 "满 ¥${DealCalculator.trimZero(coupon.minSpend)} 减 ¥${DealCalculator.trimZero(coupon.discount)} · ${if (coupon.stackableWithStorePromo) "可叠加满减" else "不可叠加"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.DarkGray
+                                style = MaterialTheme.typography.bodySmall, color = Color.DarkGray
                             )
                         }
                         Switch(
                             checked = coupon.enabled,
-                            onCheckedChange = { checked ->
-                                onUpdateCoupons(coupons.map { if (it.id == coupon.id) it.copy(enabled = checked) else it })
-                            }
+                            onCheckedChange = { checked -> onUpdateCoupons(coupons.map { if (it.id == coupon.id) it.copy(enabled = checked) else it }) }
                         )
                         IconButton(onClick = { onUpdateCoupons(coupons.filterNot { it.id == coupon.id }) }) {
                             Icon(Icons.Default.Delete, contentDescription = "删除")
@@ -729,26 +713,16 @@ private fun WalletScreen(
                     }
                 }
             }
-
             item { Spacer(Modifier.height(72.dp)) }
         }
 
-        FloatingActionButton(
-            onClick = { showAddCoupon = true },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp)
-        ) {
+        FloatingActionButton(onClick = { showAddCoupon = true }, modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp)) {
             Icon(Icons.Default.Add, contentDescription = "添加红包")
         }
     }
 
     if (showAddCoupon) {
-        AddCouponDialog(
-            onDismiss = { showAddCoupon = false },
-            onConfirm = { newCoupon ->
-                onUpdateCoupons(coupons + newCoupon)
-                showAddCoupon = false
-            }
-        )
+        AddCouponDialog(onDismiss = { showAddCoupon = false }, onConfirm = { onUpdateCoupons(coupons + it); showAddCoupon = false })
     }
 }
 
@@ -764,36 +738,12 @@ private fun AddCouponDialog(onDismiss: () -> Unit, onConfirm: (Coupon) -> Unit) 
         title = { Text("添加仓库红包") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("红包名称（可选）") },
-                    placeholder = { Text("如：超级餐补券满20减8") },
-                    singleLine = true
-                )
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("红包名称（可选）") }, singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = minSpend,
-                        onValueChange = { minSpend = it },
-                        label = { Text("门槛(元)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = discount,
-                        onValueChange = { discount = it },
-                        label = { Text("减免(元)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
+                    OutlinedTextField(value = minSpend, onValueChange = { minSpend = it }, label = { Text("门槛(元)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = discount, onValueChange = { discount = it }, label = { Text("减免(元)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Text("可与店铺满减叠加")
                     Switch(checked = stackable, onCheckedChange = { stackable = it })
                 }
@@ -809,17 +759,12 @@ private fun AddCouponDialog(onDismiss: () -> Unit, onConfirm: (Coupon) -> Unit) 
                 }
             }) { Text("保存") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 
 @Composable
-private fun StoresScreen(
-    stores: List<Store>,
-    onUpdateStores: (List<Store>) -> Unit
-) {
+private fun StoresScreen(stores: List<Store>, onUpdateStores: (List<Store>) -> Unit) {
     var filterCategory by remember { mutableStateOf(StoreCategory.ALL) }
     var showAddStore by remember { mutableStateOf(false) }
     var addDishForStore by remember { mutableStateOf<Store?>(null) }
@@ -830,93 +775,43 @@ private fun StoresScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(StoreCategory.entries) { cat ->
-                    FilterChip(
-                        selected = filterCategory == cat,
-                        onClick = { filterCategory = cat },
-                        label = { Text(cat.label, fontSize = 12.sp) }
-                    )
+                    FilterChip(selected = filterCategory == cat, onClick = { filterCategory = cat }, label = { Text(cat.label, fontSize = 12.sp) })
                 }
             }
-
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
+            LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
                 itemsIndexed(visibleStores) { _, store ->
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Surface(color = JdGoldBg, shape = RoundedCornerShape(4.dp)) {
-                                            Text(
-                                                store.category.label,
-                                                fontSize = 10.sp,
-                                                color = JdGoldText,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                            )
+                                            Text(store.category.label, fontSize = 10.sp, color = JdGoldText, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
                                         }
                                         Spacer(Modifier.width(6.dp))
                                         Text(store.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                     }
-                                    Text(
-                                        "起送 ¥${DealCalculator.trimZero(store.minOrderThreshold)} · 配送 ¥${DealCalculator.trimZero(store.deliveryFee)} · 约${store.deliveryMinutes}分钟 · ${DealCalculator.trimZero(store.distanceKm)}km",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color.DarkGray
-                                    )
+                                    Text("起送 ¥${DealCalculator.trimZero(store.minOrderThreshold)} · 配送 ¥${DealCalculator.trimZero(store.deliveryFee)} · 约${store.deliveryMinutes}分", style = MaterialTheme.typography.bodySmall, color = Color.DarkGray)
                                     if (store.fullReductions.isNotEmpty()) {
-                                        Text(
-                                            "店铺满减：${DealCalculator.formatFullReductions(store.fullReductions)}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = JdRed
-                                        )
+                                        Text("店铺满减：${DealCalculator.formatFullReductions(store.fullReductions)}", style = MaterialTheme.typography.bodySmall, color = JdRed)
                                     }
                                 }
                                 IconButton(onClick = { onUpdateStores(stores.filterNot { it.id == store.id }) }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除商铺")
                                 }
                             }
-
                             HorizontalDivider()
-
                             store.dishes.forEach { dish ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        "${dish.name}（¥${DealCalculator.trimZero(dish.price)} + 打包¥${DealCalculator.trimZero(dish.packagingFee)}）",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    IconButton(onClick = {
-                                        onUpdateStores(stores.map { s ->
-                                            if (s.id == store.id) s.copy(dishes = s.dishes.filterNot { it.id == dish.id }) else s
-                                        })
-                                    }) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("${dish.name}（¥${DealCalculator.trimZero(dish.price)} + 打包¥${DealCalculator.trimZero(dish.packagingFee)}）", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { onUpdateStores(stores.map { s -> if (s.id == store.id) s.copy(dishes = s.dishes.filterNot { it.id == dish.id }) else s }) }) {
                                         Icon(Icons.Default.Delete, contentDescription = "删除菜品", modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
-
-                            OutlinedButton(
-                                onClick = { addDishForStore = store },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
+                            OutlinedButton(onClick = { addDishForStore = store }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("添加菜品 / 商品")
@@ -927,36 +822,19 @@ private fun StoresScreen(
                 item { Spacer(Modifier.height(72.dp)) }
             }
         }
-
-        FloatingActionButton(
-            onClick = { showAddStore = true },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp)
-        ) {
+        FloatingActionButton(onClick = { showAddStore = true }, modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp)) {
             Icon(Icons.Default.Add, contentDescription = "添加商铺")
         }
     }
 
     if (showAddStore) {
-        AddStoreDialog(
-            onDismiss = { showAddStore = false },
-            onConfirm = { newStore ->
-                onUpdateStores(stores + newStore)
-                showAddStore = false
-            }
-        )
+        AddStoreDialog(onDismiss = { showAddStore = false }, onConfirm = { onUpdateStores(stores + it); showAddStore = false })
     }
-
-    addDishForStore?.let { targetStore ->
-        AddDishDialog(
-            storeName = targetStore.name,
-            onDismiss = { addDishForStore = null },
-            onConfirm = { newDish ->
-                onUpdateStores(stores.map { s ->
-                    if (s.id == targetStore.id) s.copy(dishes = s.dishes + newDish) else s
-                })
-                addDishForStore = null
-            }
-        )
+    addDishForStore?.let { target ->
+        AddDishDialog(storeName = target.name, onDismiss = { addDishForStore = null }, onConfirm = { dish ->
+            onUpdateStores(stores.map { s -> if (s.id == target.id) s.copy(dishes = s.dishes + dish) else s })
+            addDishForStore = null
+        })
     }
 }
 
@@ -972,67 +850,24 @@ private fun AddStoreDialog(onDismiss: () -> Unit, onConfirm: (Store) -> Unit) {
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("添加商铺（选栏目与配送）") },
+        title = { Text("添加商铺") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("商铺名称") },
-                    singleLine = true
-                )
-                Text("所属栏目", fontSize = 12.sp, color = Color.DarkGray)
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("商铺名称") }, singleLine = true)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(StoreCategory.selectableCategories) { cat ->
-                        FilterChip(
-                            selected = category == cat,
-                            onClick = { category = cat },
-                            label = { Text(cat.label, fontSize = 11.sp) }
-                        )
+                        FilterChip(selected = category == cat, onClick = { category = cat }, label = { Text(cat.label, fontSize = 11.sp) })
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = minThreshold,
-                        onValueChange = { minThreshold = it },
-                        label = { Text("起送(元)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = deliveryFee,
-                        onValueChange = { deliveryFee = it },
-                        label = { Text("配送(元)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
+                    OutlinedTextField(value = minThreshold, onValueChange = { minThreshold = it }, label = { Text("起送(元)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = deliveryFee, onValueChange = { deliveryFee = it }, label = { Text("配送(元)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = deliveryMinutes,
-                        onValueChange = { deliveryMinutes = it },
-                        label = { Text("时长(分)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = distanceKm,
-                        onValueChange = { distanceKm = it },
-                        label = { Text("距离(km)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
+                    OutlinedTextField(value = deliveryMinutes, onValueChange = { deliveryMinutes = it }, label = { Text("时长(分)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = distanceKm, onValueChange = { distanceKm = it }, label = { Text("距离(km)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
                 }
-                OutlinedTextField(
-                    value = promoText,
-                    onValueChange = { promoText = it },
-                    label = { Text("满减规则（如 20-4, 35-9）") },
-                    singleLine = true
-                )
+                OutlinedTextField(value = promoText, onValueChange = { promoText = it }, label = { Text("满减规则（如 20-4, 35-9）") }, singleLine = true)
             }
         },
         confirmButton = {
@@ -1052,9 +887,7 @@ private fun AddStoreDialog(onDismiss: () -> Unit, onConfirm: (Store) -> Unit) {
                 }
             }) { Text("添加") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 
@@ -1069,29 +902,10 @@ private fun AddDishDialog(storeName: String, onDismiss: () -> Unit, onConfirm: (
         title = { Text("为「$storeName」添加商品") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("菜品/商品名称") },
-                    singleLine = true
-                )
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("菜品/商品名称") }, singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = price,
-                        onValueChange = { price = it },
-                        label = { Text("价格(元)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = pkg,
-                        onValueChange = { pkg = it },
-                        label = { Text("打包费(元)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
+                    OutlinedTextField(value = price, onValueChange = { price = it }, label = { Text("价格(元)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = pkg, onValueChange = { pkg = it }, label = { Text("打包费(元)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
                 }
             }
         },
@@ -1103,8 +917,6 @@ private fun AddDishDialog(storeName: String, onDismiss: () -> Unit, onConfirm: (
                 }
             }) { Text("添加") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }

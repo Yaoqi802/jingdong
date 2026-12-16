@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">秒送省钱助手</string>
+    <string name="accessibility_service_label">秒送省钱助手（只读比价识别）</string>
+    <string name="accessibility_service_desc">仅在您主动使用悬浮窗比价时读取屏幕上可见的优惠券、配送费与菜品价格文字用于本地计算，不执行任何自动点击或下单操作。</string>
 </resources>

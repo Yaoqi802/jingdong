@@ -36,12 +36,6 @@ object DealCalculator {
         }
     }
 
-    fun formatFullReductionsInput(rules: List<FullReductionRule>): String {
-        return rules.joinToString(", ") {
-            "${trimZero(it.threshold)}-${trimZero(it.discount)}"
-        }
-    }
-
     fun trimZero(v: Double): String {
         val r = round2(v)
         return if (r == r.toLong().toDouble()) r.toLong().toString()
@@ -53,17 +47,14 @@ object DealCalculator {
         return "${trimZero(fold)}折"
     }
 
-    /**
-     * 按栏目、搜索词、起送门槛与排序方式计算所有最优到手价
-     */
     fun rankAllDeals(
         stores: List<Store>,
         coupons: List<Coupon>,
         monthlyCard: MonthlyCardConfig,
-        category: StoreCategory,
-        searchQuery: String,
-        onlyQualified: Boolean,
-        sortMode: SortMode
+        category: StoreCategory = StoreCategory.ALL,
+        searchQuery: String = "",
+        onlyQualified: Boolean = false,
+        sortMode: SortMode = SortMode.LOWEST_PRICE
     ): List<DealResult> {
         val activeCoupons = coupons.filter { it.enabled }
         val query = searchQuery.trim().lowercase()
@@ -114,18 +105,15 @@ object DealCalculator {
         val meetsThreshold = subtotal >= store.minOrderThreshold
         val shortage = if (meetsThreshold) 0.0 else round2(store.minOrderThreshold - subtotal)
 
-        // 1. 配送费及超级月卡运费减免
         val deliverySaved = if (monthlyCard.enabled) {
             minOf(store.deliveryFee, max(0.0, monthlyCard.deliveryFeeDiscount))
         } else 0.0
         val actualDelivery = round2(max(0.0, store.deliveryFee - deliverySaved))
 
-        // 2. 店铺阶梯满减
         val bestStoreReduction = store.fullReductions
             .filter { subtotal >= it.threshold }
             .maxOfOrNull { it.discount } ?: 0.0
 
-        // 3. 方案A（店铺满减 + 可叠加红包）vs 方案B（高额不可叠加券）
         val afterStoreReduction = round2(max(0.0, subtotal - bestStoreReduction))
         val bestStackableCoupon = activeCoupons
             .filter { it.stackableWithStorePromo && afterStoreReduction >= it.minSpend }
@@ -159,7 +147,6 @@ object DealCalculator {
             }
         }
 
-        // 4. 超级月卡再减（先算固定立减，再算折上折）
         val monthlyExtra = if (monthlyCard.enabled && subtotal >= monthlyCard.extraDiscountMinSpend) {
             max(0.0, monthlyCard.extraDiscount)
         } else 0.0

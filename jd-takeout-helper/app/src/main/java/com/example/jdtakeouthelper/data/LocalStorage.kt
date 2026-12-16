@@ -1,6 +1,9 @@
 package com.example.jdtakeouthelper.data
 
 import android.content.Context
+import android.content.SharedPreferences
+import com.example.jdtakeouthelper.engine.ParsedScreenData
+import com.example.jdtakeouthelper.model.CaptureRecord
 import com.example.jdtakeouthelper.model.Coupon
 import com.example.jdtakeouthelper.model.Dish
 import com.example.jdtakeouthelper.model.FullReductionRule
@@ -12,7 +15,8 @@ import org.json.JSONObject
 
 class LocalStorage(context: Context) {
 
-    private val prefs = context.getSharedPreferences("jd_takeout_helper_v2_prefs", Context.MODE_PRIVATE)
+    val prefs: SharedPreferences =
+        context.getSharedPreferences("jd_takeout_helper_v3_prefs", Context.MODE_PRIVATE)
 
     fun loadCoupons(): List<Coupon> {
         val raw = prefs.getString(KEY_COUPONS, null) ?: return defaultCoupons()
@@ -56,7 +60,8 @@ class LocalStorage(context: Context) {
                 extraDiscount = o.optDouble("extraDiscount", 2.0),
                 extraDiscountMinSpend = o.optDouble("extraDiscountMinSpend", 15.0),
                 discountRate = o.optDouble("discountRate", 0.95),
-                deliveryFeeDiscount = o.optDouble("deliveryFeeDiscount", 3.0)
+                deliveryFeeDiscount = o.optDouble("deliveryFeeDiscount", 3.0),
+                remainingCount = o.optInt("remainingCount", 24)
             )
         }.getOrElse { MonthlyCardConfig() }
     }
@@ -68,6 +73,7 @@ class LocalStorage(context: Context) {
             put("extraDiscountMinSpend", config.extraDiscountMinSpend)
             put("discountRate", config.discountRate)
             put("deliveryFeeDiscount", config.deliveryFeeDiscount)
+            put("remainingCount", config.remainingCount)
         }
         prefs.edit().putString(KEY_MONTHLY_CARD, o.toString()).apply()
     }
@@ -146,70 +152,116 @@ class LocalStorage(context: Context) {
         prefs.edit().putString(KEY_STORES, arr.toString()).apply()
     }
 
+    fun loadCaptureHistory(): List<CaptureRecord> {
+        val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                CaptureRecord(o.optLong("ts"), o.optString("summary"))
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    fun appendCaptureHistory(summary: String) {
+        val updated = (listOf(CaptureRecord(System.currentTimeMillis(), summary)) + loadCaptureHistory()).take(30)
+        val arr = JSONArray()
+        updated.forEach { r ->
+            arr.put(JSONObject().apply {
+                put("ts", r.timestamp)
+                put("summary", r.summary)
+            })
+        }
+        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
+    }
+
+    /** 清空所有示例门店与示例红包，只保留真实数据 */
+    fun clearSampleData() {
+        saveStores(loadStores().filterNot { it.name.contains("示例") })
+        saveCoupons(loadCoupons().filterNot { it.name.contains("示例") })
+    }
+
+    /** 将悬浮窗采集到的京东屏幕数据合并去重并保存，返回摘要文案 */
+    fun mergeParsedScreenData(parsed: ParsedScreenData): String {
+        var addedCoupons = 0
+        var addedStores = 0
+        var addedDishes = 0
+
+        if (parsed.coupons.isNotEmpty()) {
+            val existing = loadCoupons().toMutableList()
+            for (c in parsed.coupons) {
+                val dup = existing.any { it.minSpend == c.minSpend && it.discount == c.discount && it.name == c.name }
+                if (!dup) {
+                    existing.add(0, c)
+                    addedCoupons++
+                }
+            }
+            if (addedCoupons > 0) saveCoupons(existing)
+        }
+
+        if (parsed.detectedMonthlyRate != null || parsed.detectedMonthlyCount != null) {
+            val cur = loadMonthlyCard()
+            saveMonthlyCard(
+                cur.copy(
+                    enabled = true,
+                    discountRate = parsed.detectedMonthlyRate ?: cur.discountRate,
+                    remainingCount = parsed.detectedMonthlyCount ?: cur.remainingCount
+                )
+            )
+        }
+
+        if (parsed.stores.isNotEmpty()) {
+            val existing = loadStores().toMutableList()
+            for (newStore in parsed.stores) {
+                val idx = existing.indexOfFirst { it.name == newStore.name }
+                if (idx == -1) {
+                    existing.add(0, newStore)
+                    addedStores++
+                    addedDishes += newStore.dishes.size
+                } else {
+                    val old = existing[idx]
+                    val mergedDishes = old.dishes.toMutableList()
+                    for (d in newStore.dishes) {
+                        if (mergedDishes.none { it.name == d.name && it.price == d.price }) {
+                            mergedDishes.add(d)
+                            addedDishes++
+                        }
+                    }
+                    existing[idx] = old.copy(
+                        minOrderThreshold = newStore.minOrderThreshold,
+                        deliveryFee = newStore.deliveryFee,
+                        deliveryMinutes = newStore.deliveryMinutes,
+                        distanceKm = newStore.distanceKm,
+                        fullReductions = newStore.fullReductions.ifEmpty { old.fullReductions },
+                        dishes = mergedDishes
+                    )
+                }
+            }
+            if (addedStores > 0 || addedDishes > 0) saveStores(existing)
+        }
+
+        val parts = mutableListOf<String>()
+        if (addedCoupons > 0) parts.add("新增 $addedCoupons 张优惠券")
+        if (addedStores > 0) parts.add("新增 $addedStores 家门店")
+        if (addedDishes > 0) parts.add("$addedDishes 道菜品")
+        if (parsed.detectedMonthlyCount != null) parts.add("月卡剩余 ${parsed.detectedMonthlyCount} 张")
+
+        val summary = if (parts.isEmpty()) {
+            "当前页暂无新的券或门店数据（可滑到京东“我的优惠券”或“秒送外卖”页再点采集）"
+        } else {
+            "采集成功：" + parts.joinToString("，")
+        }
+        if (parts.isNotEmpty()) appendCaptureHistory(summary)
+        return summary
+    }
+
     private fun defaultCoupons(): List<Coupon> = listOf(
-        Coupon(name = "超级餐补券 满20减9", minSpend = 20.0, discount = 9.0, stackableWithStorePromo = true),
-        Coupon(name = "秒送外卖券 满15减6", minSpend = 15.0, discount = 6.0, stackableWithStorePromo = true),
-        Coupon(name = "大额专享券 满30减14", minSpend = 30.0, discount = 14.0, stackableWithStorePromo = false)
+        Coupon(name = "超级餐补券（示例）", minSpend = 25.0, discount = 13.0, stackableWithStorePromo = true),
+        Coupon(name = "晚餐超补好运券（示例）", minSpend = 5.0, discount = 4.0, stackableWithStorePromo = true),
+        Coupon(name = "无门槛超补券（示例）", minSpend = 0.0, discount = 3.01, stackableWithStorePromo = true)
     )
 
     private fun defaultStores(): List<Store> = listOf(
-        // 汉堡披萨
-        Store(
-            name = "塔斯汀中国汉堡（示例）",
-            category = StoreCategory.BURGER_PIZZA,
-            rating = 4.8,
-            deliveryMinutes = 26,
-            distanceKm = 1.2,
-            minOrderThreshold = 15.0,
-            deliveryFee = 3.0,
-            fullReductions = listOf(FullReductionRule(20.0, 4.0), FullReductionRule(35.0, 9.0)),
-            dishes = listOf(
-                Dish(name = "香辣鸡腿中国汉堡+可乐", price = 19.9, packagingFee = 1.5),
-                Dish(name = "藤椒鸡腿双堡单人餐", price = 28.9, packagingFee = 2.0)
-            )
-        ),
-        Store(
-            name = "必胜客宅急送（示例）",
-            category = StoreCategory.BURGER_PIZZA,
-            rating = 4.7,
-            deliveryMinutes = 34,
-            distanceKm = 2.1,
-            minOrderThreshold = 25.0,
-            deliveryFee = 4.0,
-            fullReductions = listOf(FullReductionRule(35.0, 8.0)),
-            dishes = listOf(
-                Dish(name = "超级至尊9寸披萨单人享", price = 34.0, packagingFee = 2.5)
-            )
-        ),
-        // 咖啡奶茶
-        Store(
-            name = "库迪咖啡 COTTI（示例）",
-            category = StoreCategory.COFFEE_TEA,
-            rating = 4.9,
-            deliveryMinutes = 19,
-            distanceKm = 0.8,
-            minOrderThreshold = 15.0,
-            deliveryFee = 2.5,
-            fullReductions = listOf(FullReductionRule(18.0, 3.0)),
-            dishes = listOf(
-                Dish(name = "生椰拿铁大杯+美式双杯", price = 19.8, packagingFee = 1.5),
-                Dish(name = "潘帕斯蓝生酪拿铁", price = 15.9, packagingFee = 1.0)
-            )
-        ),
-        Store(
-            name = "霸王茶姬（示例）",
-            category = StoreCategory.COFFEE_TEA,
-            rating = 4.8,
-            deliveryMinutes = 24,
-            distanceKm = 1.4,
-            minOrderThreshold = 18.0,
-            deliveryFee = 3.0,
-            fullReductions = listOf(FullReductionRule(25.0, 4.0)),
-            dishes = listOf(
-                Dish(name = "伯牙绝弦大杯（标准冰）", price = 20.0, packagingFee = 1.5)
-            )
-        ),
-        // 米粉面饭
         Store(
             name = "七鲜小厨·京东自营（示例）",
             category = StoreCategory.RICE_NOODLE,
@@ -218,54 +270,23 @@ class LocalStorage(context: Context) {
             deliveryMinutes = 28,
             distanceKm = 1.1,
             minOrderThreshold = 15.0,
-            deliveryFee = 3.0,
-            fullReductions = listOf(FullReductionRule(20.0, 4.0), FullReductionRule(35.0, 9.0)),
+            deliveryFee = 0.0,
+            fullReductions = listOf(FullReductionRule(20.0, 4.0)),
             dishes = listOf(
-                Dish(name = "现炒小炒牛肉+五常米饭", price = 22.8, packagingFee = 1.5),
-                Dish(name = "招牌黑金香菇卤肉饭", price = 18.5, packagingFee = 1.5)
+                Dish(name = "现炒小炒牛肉+五常米饭", price = 22.8, packagingFee = 1.5)
             )
         ),
-        // 便利店
         Store(
-            name = "7-ELEVEN 便利店（示例）",
-            category = StoreCategory.CONVENIENCE,
-            rating = 4.7,
-            deliveryMinutes = 22,
-            distanceKm = 0.7,
-            minOrderThreshold = 20.0,
-            deliveryFee = 3.0,
-            fullReductions = listOf(FullReductionRule(25.0, 5.0)),
-            dishes = listOf(
-                Dish(name = "好炖关东煮+饭团+乌龙茶", price = 23.5, packagingFee = 1.0),
-                Dish(name = "黑椒鸡排便当+酸奶", price = 21.9, packagingFee = 1.0)
-            )
-        ),
-        // 水果生鲜
-        Store(
-            name = "百果园（示例）",
-            category = StoreCategory.FRUIT_FRESH,
+            name = "塔斯汀中国汉堡（示例）",
+            category = StoreCategory.BURGER_PIZZA,
             rating = 4.8,
-            deliveryMinutes = 30,
-            distanceKm = 1.6,
-            minOrderThreshold = 20.0,
-            deliveryFee = 3.5,
-            fullReductions = listOf(FullReductionRule(29.0, 6.0)),
+            deliveryMinutes = 26,
+            distanceKm = 1.2,
+            minOrderThreshold = 15.0,
+            deliveryFee = 3.0,
+            fullReductions = listOf(FullReductionRule(20.0, 4.0)),
             dishes = listOf(
-                Dish(name = "鲜切麒麟西瓜+阳光玫瑰拼盘", price = 28.8, packagingFee = 1.5)
-            )
-        ),
-        // 夜宵烧烤
-        Store(
-            name = "木屋烧烤（示例）",
-            category = StoreCategory.BBQ_SNACK,
-            rating = 4.6,
-            deliveryMinutes = 35,
-            distanceKm = 2.3,
-            minOrderThreshold = 25.0,
-            deliveryFee = 4.0,
-            fullReductions = listOf(FullReductionRule(35.0, 8.0)),
-            dishes = listOf(
-                Dish(name = "羔羊肉串6串+烤鸡翅+烤茄子", price = 36.0, packagingFee = 2.0)
+                Dish(name = "香辣鸡腿中国汉堡+可乐", price = 19.9, packagingFee = 1.5)
             )
         )
     )
@@ -274,5 +295,6 @@ class LocalStorage(context: Context) {
         private const val KEY_COUPONS = "coupons_json"
         private const val KEY_MONTHLY_CARD = "monthly_card_json"
         private const val KEY_STORES = "stores_json"
+        private const val KEY_HISTORY = "capture_history_json"
     }
 }
